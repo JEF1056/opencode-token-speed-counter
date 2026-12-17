@@ -33,9 +33,17 @@ export function present(
       ? ((n: number) => new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(n))
       : ((n: number) => n.toFixed(1).replace(/\.0$/, "")))
   const number = (n: number | undefined) => n === undefined ? "—" : format(n)
+  const intFormat = (n: number) => {
+    const rounded = Math.round(n)
+    return formatNumber
+      ? formatNumber(rounded)
+      : (typeof Intl !== "undefined" && typeof Intl.NumberFormat === "function"
+        ? new Intl.NumberFormat(locale, { maximumFractionDigits: 0 }).format(rounded)
+        : String(rounded))
+  }
   const prefix = value.approximate ? "≈ " : ""
   const status: Status = value.status
-  const rate = value.rate === undefined ? undefined : `${prefix}${number(value.rate)} tok/s`
+  const rate = value.rate === undefined ? undefined : `${prefix}${intFormat(value.rate)} tok/s`
   const label = !compatible ? text.unavailable : rate ? `${rate} · ${text[status]}` : text[status]
   return {
     label,

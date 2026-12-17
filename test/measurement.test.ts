@@ -137,5 +137,5 @@ test("French and English labels expose status, model, precision and compatibilit
   assert.equal(present(value, "en-US").label, "50 tok/s · done")
   assert.equal(present(value, "fr").rows.find((row) => row.id === "model")?.detail, "openrouter/model")
   assert.equal(present(value, "fr", false).label, "Indisponible")
-  assert.match(present(measure(snapshot(), 3000), "fr").label, /1,5/)
+  assert.match(present(measure(snapshot(), 3000), "fr").label, /2 tok\/s/)
 })
