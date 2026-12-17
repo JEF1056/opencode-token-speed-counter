@@ -232,7 +232,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
     return { measurement, view, busy }
   }
 
-  function renderStatTile(label: string, value: string) {
+  function renderStatTile(label: string, value: string, fill = "surface-1") {
     return ui.col(
       {
         grow: 1,
@@ -241,7 +241,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
         px: 9,
         py: 7,
         radius: 7,
-        fill: "surface-1",
+        fill,
         border: "border-weak",
       },
       [
@@ -287,7 +287,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
       const fmtInt = (n: number | undefined) =>
         n === undefined ? "—" : I18n.Number(Math.round(n), { maximumFractionDigits: 0 })
       const fmtSec = (n: number | undefined) =>
-        n === undefined ? "—" : `${I18n.Number(n, { maximumFractionDigits: 1 })} s`
+        n === undefined ? "—" : `${n.toFixed(1).replace(/\.0$/, "")} s`
       const isLive = measurement.status === "streaming" || measurement.status === "waiting" || measurement.status === "tools"
       const isDone = measurement.status === "done"
       const statusText =
@@ -358,9 +358,9 @@ module.exports = plugin.defineWindow((ctx: any) => {
           ]),
         ]),
 
-        // Entire conversation stats
+        // Entire conversation stats (2x2 grid + summary row, zero truncation)
         conv
-          ? ui.col({ gap: 5, pad: 10, radius: 8, fill: "surface-1", border: "border-weak", w: "full" }, [
+          ? ui.col({ gap: 6, pad: 10, radius: 8, fill: "surface-1", border: "border-weak", w: "full" }, [
               ui.row({ w: "full", justify: "between", align: "center" }, [
                 ui.text("Entire conversation", { size: 11, weight: "semibold", color: "text-strong" }),
                 ui.text(`${conv.steps} ${conv.steps === 1 ? "step" : "steps"}`, {
@@ -369,10 +369,31 @@ module.exports = plugin.defineWindow((ctx: any) => {
                   color: "text-weaker",
                 }),
               ]),
-              renderDetailRow("Total tokens", `${convPrefix}${fmtInt(conv.total)} (${fmtInt(conv.output)} out · ${fmtInt(conv.reasoning)} reas)`),
-              renderDetailRow("Avg TTFT", fmtSec(conv.avgTtft)),
-              renderDetailRow("Total gen time", fmtSec(conv.duration)),
-              renderDetailRow("Avg speed", convAvgText),
+              ui.row({ gap: 6, w: "full" }, [
+                renderStatTile("Output", `${convPrefix}${fmtInt(conv.output)}`, "surface-2"),
+                renderStatTile("Reasoning", `${convPrefix}${fmtInt(conv.reasoning)}`, "surface-2"),
+              ]),
+              ui.row({ gap: 6, w: "full" }, [
+                renderStatTile("Avg TTFT", fmtSec(conv.avgTtft), "surface-2"),
+                renderStatTile("Total gen", fmtSec(conv.duration), "surface-2"),
+              ]),
+              ui.row({ w: "full", justify: "between", align: "center", px: 2, pt: 2 }, [
+                ui.text(`Total ${convPrefix}${fmtInt(conv.total)}`, {
+                  size: 11,
+                  mono: true,
+                  tabular: true,
+                  color: "text-weak",
+                  noWrap: true,
+                }),
+                ui.text(`Avg ${convAvgText}`, {
+                  size: 11,
+                  weight: "semibold",
+                  mono: true,
+                  tabular: true,
+                  color: "text-strong",
+                  noWrap: true,
+                }),
+              ]),
             ])
           : null,
       ])
