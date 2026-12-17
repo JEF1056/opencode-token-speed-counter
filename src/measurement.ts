@@ -28,6 +28,8 @@ export interface Measurement {
   status: Status
   approximate: boolean
   rate?: number
+  conversationRate?: number
+  conversationApproximate?: boolean
   duration?: number
   ttft?: number
   output?: number
@@ -111,5 +113,47 @@ export function measure(snapshot: Snapshot, now: number): Measurement {
       (result.total > 0 || !result.approximate)) result.rate = result.total / result.duration
   if (result.duration === undefined && status !== "waiting" && status !== "disconnected" &&
       status !== "interrupted" && status !== "failed") result.status = "unavailable"
+
+  // Conversation-wide tok/s across all assistant messages in the conversation.
+  let convTokens = 0
+  let convDuration = 0
+  let convApprox = false
+  let convHasExact = false
+  for (const m of snapshot.messages) {
+    if (m.type !== "assistant") continue
+    const isCurrent = m === message
+    const mStreamed = m.time.streamed !== undefined
+    const mEnd = mStreamed ? m.time.streamed! : (isCurrent && !terminal && snapshot.connected ? now : undefined)
+    if (mEnd === undefined || !Number.isFinite(mEnd) || !Number.isFinite(m.time.created) || m.time.created <= 0 || mEnd <= m.time.created) {
+      continue
+    }
+    let mTokens = 0
+    let mApprox = true
+    if (mStreamed && m.tokens && valid(m.tokens.output) && valid(m.tokens.reasoning)) {
+      mTokens = m.tokens.output + m.tokens.reasoning
+      mApprox = false
+      convHasExact = true
+    } else {
+      const chars = (m.content ?? []).reduce((sum, part) =>
+        sum + (part.type === "text" || part.type === "reasoning" ? Array.from(part.text ?? "").length : 0), 0)
+      mTokens = chars / 4
+      convApprox = true
+    }
+    const mHiddenReasoning = (m.tokens?.reasoning ?? 0) > 0 &&
+      !(m.content ?? []).some((part) => part.type === "reasoning" && (part.text?.length ?? 0) > 0)
+    let mDur = (mEnd - m.time.created) / 1000
+    if (m.time.firstToken !== undefined && Number.isFinite(m.time.firstToken) && m.time.firstToken >= m.time.created && mEnd > m.time.firstToken && !mHiddenReasoning) {
+      const candidate = (mEnd - m.time.firstToken) / 1000
+      if (!mTokens || mTokens <= candidate * 3000) mDur = candidate
+    }
+    if (mDur > 0 && (mTokens > 0 || !mApprox)) {
+      convTokens += mTokens
+      convDuration += mDur
+    }
+  }
+  if (convDuration > 0 && (convTokens > 0 || convHasExact)) {
+    result.conversationRate = convTokens / convDuration
+    result.conversationApproximate = convApprox
+  }
   return result
 }

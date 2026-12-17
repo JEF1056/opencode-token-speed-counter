@@ -111,6 +111,14 @@ module.exports = plugin.defineWindow((ctx: any) => {
 
   let connected = Boolean(Server.IsLive())
   let timer: number | null = null
+  let lastRefreshAt = 0
+
+  function refreshThrottled(force = false) {
+    const now = Date.now()
+    if (!force && now - lastRefreshAt < 250) return
+    lastRefreshAt = now
+    pill.Refresh()
+  }
 
   const messagesCache = new Map<string, Message[]>()
   const versionCache = new Map<string, string>()
@@ -142,12 +150,12 @@ module.exports = plugin.defineWindow((ctx: any) => {
     try {
       const res = await Server.RequestAsync(
         "GET",
-        `/api/session/${Server.EncodeUri(sessionId)}/message?limit=20&order=desc`,
+        `/api/session/${Server.EncodeUri(sessionId)}/message?limit=100&order=desc`,
       )
       if (res?.ok && res.json !== undefined) {
         const session = Sessions.Get(sessionId)
         messagesCache.set(sessionId, normalizeMessages(res.json, session))
-        pill.Refresh()
+        refreshThrottled(true)
       }
     } catch {
       // Keep last known messages on transient errors so the pill never flickers.
@@ -162,7 +170,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
   const syncTimer = (sessionId: string | undefined, busy: boolean) => {
     if (busy && timer === null) {
       timer = setInterval(() => {
-        pill.Refresh()
+        refreshThrottled(true)
       }, 250)
     } else if (!busy && timer !== null) {
       clearInterval(timer)
@@ -274,14 +282,14 @@ module.exports = plugin.defineWindow((ctx: any) => {
         reasoningParts: new Map(),
         toolInputParts: new Map(),
       })
-      pill.Refresh()
+      refreshThrottled(true)
       return
     }
 
     if (type === "session.step.first-token" && mid) {
       const buf = getOrCreateBuffer(sid, mid)
       if (buf.firstToken === undefined) buf.firstToken = Date.now()
-      pill.Refresh()
+      refreshThrottled(true)
       return
     }
 
@@ -290,7 +298,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
       if (buf.firstToken === undefined) buf.firstToken = Date.now()
       const ord = typeof d.ordinal === "number" ? d.ordinal : 0
       buf.reasoningParts.set(ord, (buf.reasoningParts.get(ord) ?? "") + d.delta)
-      pill.Refresh()
+      refreshThrottled()
       return
     }
 
@@ -298,7 +306,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
       const buf = getOrCreateBuffer(sid, mid)
       const ord = typeof d.ordinal === "number" ? d.ordinal : 0
       buf.reasoningParts.set(ord, d.text)
-      pill.Refresh()
+      refreshThrottled()
       return
     }
 
@@ -307,7 +315,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
       if (buf.firstToken === undefined) buf.firstToken = Date.now()
       const ord = typeof d.ordinal === "number" ? d.ordinal : 0
       buf.textParts.set(ord, (buf.textParts.get(ord) ?? "") + d.delta)
-      pill.Refresh()
+      refreshThrottled()
       return
     }
 
@@ -315,7 +323,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
       const buf = getOrCreateBuffer(sid, mid)
       const ord = typeof d.ordinal === "number" ? d.ordinal : 0
       buf.textParts.set(ord, d.text)
-      pill.Refresh()
+      refreshThrottled()
       return
     }
 
@@ -324,7 +332,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
       if (buf.firstToken === undefined) buf.firstToken = Date.now()
       const tid = typeof d.id === "string" ? d.id : "tool"
       buf.toolInputParts.set(tid, (buf.toolInputParts.get(tid) ?? "") + d.delta)
-      pill.Refresh()
+      refreshThrottled()
       return
     }
 
@@ -332,7 +340,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
       const buf = getOrCreateBuffer(sid, mid)
       const tid = typeof d.id === "string" ? d.id : "tool"
       buf.toolInputParts.set(tid, d.text)
-      pill.Refresh()
+      refreshThrottled()
       return
     }
 
