@@ -4,6 +4,10 @@ import { present } from "./presentation.js"
 declare function require(name: string): any
 declare function setInterval(cb: () => void, ms: number): number
 declare function clearInterval(id: number): void
+declare function setTimeout(cb: () => void, ms: number): number
+declare function clearTimeout(id: number): void
+
+const IDLE_HIDE_MS = 5 * 60 * 1000
 
 const plugin = require("@opencode/plugin")
 const ui = require("@opencode/ui")
@@ -111,6 +115,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
 
   let connected = Boolean(Server.IsLive())
   let timer: number | null = null
+  let idleTimer: number | null = null
   let lastRefreshAt = 0
 
   function refreshThrottled(force = false) {
@@ -179,6 +184,22 @@ module.exports = plugin.defineWindow((ctx: any) => {
     }
   }
 
+  const syncIdleTimer = (busy: boolean, completedAt: number | undefined) => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer)
+      idleTimer = null
+    }
+    if (!busy && completedAt !== undefined) {
+      const remaining = IDLE_HIDE_MS - (Date.now() - completedAt)
+      if (remaining > 0) {
+        idleTimer = setTimeout(() => {
+          idleTimer = null
+          pill.Refresh()
+        }, remaining + 50)
+      }
+    }
+  }
+
   function computeView(sessionId: string) {
     const session = Sessions.Get(sessionId)
     const busy = Boolean(session?.busy)
@@ -203,9 +224,12 @@ module.exports = plugin.defineWindow((ctx: any) => {
       messages,
     }
     const measurement = measure(snapshot, Date.now())
+    if (routed && routed.id === sessionId) {
+      syncIdleTimer(busy, measurement.completedAt)
+    }
     const locale = I18n.Locale()?.tag ?? "en-US"
     const view = present(measurement, locale, true, (n) => I18n.Number(n, { maximumFractionDigits: 1 }))
-    return { measurement, view }
+    return { measurement, view, busy }
   }
 
   function renderStatTile(label: string, value: string) {
@@ -227,10 +251,22 @@ module.exports = plugin.defineWindow((ctx: any) => {
     )
   }
 
+  function renderDetailRow(label: string, value: string, mono = true) {
+    return ui.row({ w: "full", justify: "between", align: "center", gap: 8 }, [
+      ui.text(label, { size: 11, color: "text-weak", shrink: false }),
+      ui.text(value, { size: 11, mono, tabular: mono, color: "text-base", truncate: true, shrink: true }),
+    ])
+  }
+
   const pill = ctx.AddComposerPill({
     id: "speed",
     show(props: { sessionId: string; directory: string }) {
-      const { measurement, view } = computeView(props.sessionId)
+      const { measurement, view, busy } = computeView(props.sessionId)
+      if (measurement.rate === undefined) return null
+      if (!busy && measurement.completedAt !== undefined && Date.now() - measurement.completedAt >= IDLE_HIDE_MS) {
+        return null
+      }
+      const rateText = `${measurement.approximate ? "≈ " : ""}${I18n.Number(Math.round(measurement.rate), { maximumFractionDigits: 0 })} tok/s`
       const tone =
         measurement.status === "failed"
           ? "danger"
@@ -240,7 +276,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
               ? "success"
               : undefined
       return {
-        label: view.label,
+        label: rateText,
         title: view.title,
         ...(tone ? { tone } : {}),
       }
@@ -248,6 +284,10 @@ module.exports = plugin.defineWindow((ctx: any) => {
     renderMenu(_view: any, props: { sessionId: string; directory: string }) {
       const { measurement, view } = computeView(props.sessionId)
       const rowVal = (id: string) => view.rows.find((r) => r.id === id)?.detail ?? "—"
+      const fmtInt = (n: number | undefined) =>
+        n === undefined ? "—" : I18n.Number(Math.round(n), { maximumFractionDigits: 0 })
+      const fmtSec = (n: number | undefined) =>
+        n === undefined ? "—" : `${I18n.Number(n, { maximumFractionDigits: 1 })} s`
       const isLive = measurement.status === "streaming" || measurement.status === "waiting" || measurement.status === "tools"
       const isDone = measurement.status === "done"
       const statusText =
@@ -266,9 +306,12 @@ module.exports = plugin.defineWindow((ctx: any) => {
                     : "Disconnected"
       const heroRate =
         measurement.rate !== undefined
-          ? `${measurement.approximate ? "≈ " : ""}${I18n.Number(Math.round(measurement.rate), { maximumFractionDigits: 0 })} tok/s`
+          ? `${measurement.approximate ? "≈ " : ""}${fmtInt(measurement.rate)} tok/s`
           : statusText
-      const convAvg = rowVal("conversationRate")
+      const conv = measurement.conversation
+      const convPrefix = conv?.approximate ? "≈ " : ""
+      const convAvgText =
+        conv?.rate !== undefined ? `${convPrefix}${fmtInt(conv.rate)} tok/s` : "—"
 
       return ui.col({ gap: 10, pad: 10, w: "full" }, [
         // Hero readout card
@@ -293,13 +336,13 @@ module.exports = plugin.defineWindow((ctx: any) => {
           ]),
           ui.row({ w: "full", align: "end", justify: "between", gap: 8 }, [
             ui.text(heroRate, { size: 18, weight: "semibold", tabular: true, color: "text-strong", noWrap: true }),
-            convAvg !== "—"
-              ? ui.text(`Conv avg ${convAvg}`, { size: 11, tabular: true, color: "text-weak", noWrap: true })
+            conv?.rate !== undefined
+              ? ui.text(`Conv avg ${convAvgText}`, { size: 11, tabular: true, color: "text-weak", noWrap: true })
               : null,
           ]),
         ]),
 
-        // 2x2 stat grid
+        // This turn 2x2 stat grid + total/model
         ui.col({ gap: 6, w: "full" }, [
           ui.row({ gap: 6, w: "full" }, [
             renderStatTile("Output", rowVal("output")),
@@ -309,19 +352,29 @@ module.exports = plugin.defineWindow((ctx: any) => {
             renderStatTile("TTFT", rowVal("ttft")),
             renderStatTile("Gen time", rowVal("duration")),
           ]),
+          ui.col({ gap: 3, w: "full", px: 2, pt: 2 }, [
+            renderDetailRow("Total generated", rowVal("total")),
+            renderDetailRow("Model", rowVal("model")),
+          ]),
         ]),
 
-        // Compact footer
-        ui.col({ gap: 3, w: "full", px: 2 }, [
-          ui.row({ w: "full", justify: "between", align: "center", gap: 8 }, [
-            ui.text("Model", { size: 11, color: "text-weaker", shrink: false }),
-            ui.text(rowVal("model"), { size: 11, mono: true, color: "text-weak", truncate: true, shrink: true }),
-          ]),
-          ui.text(
-            `${rowVal("precision")} · ${measurement.ttft !== undefined ? "Excludes TTFT & tools" : "Includes TTFT; excludes tools"}`,
-            { size: 10, color: "text-weaker", w: "full", wrap: true },
-          ),
-        ]),
+        // Entire conversation stats
+        conv
+          ? ui.col({ gap: 5, pad: 10, radius: 8, fill: "surface-1", border: "border-weak", w: "full" }, [
+              ui.row({ w: "full", justify: "between", align: "center" }, [
+                ui.text("Entire conversation", { size: 11, weight: "semibold", color: "text-strong" }),
+                ui.text(`${conv.steps} ${conv.steps === 1 ? "step" : "steps"}`, {
+                  size: 11,
+                  tabular: true,
+                  color: "text-weaker",
+                }),
+              ]),
+              renderDetailRow("Total tokens", `${convPrefix}${fmtInt(conv.total)} (${fmtInt(conv.output)} out · ${fmtInt(conv.reasoning)} reas)`),
+              renderDetailRow("Avg TTFT", fmtSec(conv.avgTtft)),
+              renderDetailRow("Total gen time", fmtSec(conv.duration)),
+              renderDetailRow("Avg speed", convAvgText),
+            ])
+          : null,
       ])
     },
   })
@@ -447,6 +500,10 @@ module.exports = plugin.defineWindow((ctx: any) => {
     if (timer !== null) {
       clearInterval(timer)
       timer = null
+    }
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer)
+      idleTimer = null
     }
     connectedSub?.Disconnect?.()
     routedSub?.Disconnect?.()

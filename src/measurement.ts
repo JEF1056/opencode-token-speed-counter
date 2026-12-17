@@ -23,6 +23,17 @@ export interface Snapshot {
   messages: readonly Message[]
 }
 
+export interface ConversationStats {
+  steps: number
+  output: number
+  reasoning: number
+  total: number
+  duration: number
+  rate?: number
+  avgTtft?: number
+  approximate: boolean
+}
+
 export interface Measurement {
   key?: string
   status: Status
@@ -30,8 +41,10 @@ export interface Measurement {
   rate?: number
   conversationRate?: number
   conversationApproximate?: boolean
+  conversation?: ConversationStats
   duration?: number
   ttft?: number
+  completedAt?: number
   output?: number
   reasoning?: number
   total?: number
@@ -68,6 +81,7 @@ export function measure(snapshot: Snapshot, now: number): Measurement {
     key: JSON.stringify([snapshot.server, snapshot.session, message.id]),
     status,
     approximate: true,
+    completedAt: message.time.completed ?? message.time.streamed,
     model: message.model ? `${message.model.providerID}/${message.model.id}` : undefined,
   }
   // Never substitute completed: it includes tool settlement. Freeze on disconnect/aborted streams.
@@ -114,46 +128,79 @@ export function measure(snapshot: Snapshot, now: number): Measurement {
   if (result.duration === undefined && status !== "waiting" && status !== "disconnected" &&
       status !== "interrupted" && status !== "failed") result.status = "unavailable"
 
-  // Conversation-wide tok/s across all assistant messages in the conversation.
+  // Conversation-wide stats across all assistant messages in the conversation.
+  let convSteps = 0
+  let convOutput = 0
+  let convReasoning = 0
   let convTokens = 0
   let convDuration = 0
+  let convTtftSum = 0
+  let convTtftCount = 0
   let convApprox = false
   let convHasExact = false
+  const seenIds = new Set<string>()
   for (const m of snapshot.messages) {
     if (m.type !== "assistant") continue
+    if (m.id) {
+      if (seenIds.has(m.id)) continue
+      seenIds.add(m.id)
+    }
     const isCurrent = m === message
     const mStreamed = m.time.streamed !== undefined
     const mEnd = mStreamed ? m.time.streamed! : (isCurrent && !terminal && snapshot.connected ? now : undefined)
     if (mEnd === undefined || !Number.isFinite(mEnd) || !Number.isFinite(m.time.created) || m.time.created <= 0 || mEnd <= m.time.created) {
       continue
     }
-    let mTokens = 0
+    let mOut = 0
+    let mReas = 0
     let mApprox = true
     if (mStreamed && m.tokens && valid(m.tokens.output) && valid(m.tokens.reasoning)) {
-      mTokens = m.tokens.output + m.tokens.reasoning
+      mOut = m.tokens.output
+      mReas = m.tokens.reasoning
       mApprox = false
       convHasExact = true
     } else {
-      const chars = (m.content ?? []).reduce((sum, part) =>
-        sum + (part.type === "text" || part.type === "reasoning" ? Array.from(part.text ?? "").length : 0), 0)
-      mTokens = chars / 4
+      mOut = (m.content ?? []).reduce((sum, part) =>
+        sum + (part.type === "text" ? Array.from(part.text ?? "").length : 0), 0) / 4
+      mReas = (m.content ?? []).reduce((sum, part) =>
+        sum + (part.type === "reasoning" ? Array.from(part.text ?? "").length : 0), 0) / 4
       convApprox = true
     }
+    const mTokens = mOut + mReas
     const mHiddenReasoning = (m.tokens?.reasoning ?? 0) > 0 &&
       !(m.content ?? []).some((part) => part.type === "reasoning" && (part.text?.length ?? 0) > 0)
     let mDur = (mEnd - m.time.created) / 1000
     if (m.time.firstToken !== undefined && Number.isFinite(m.time.firstToken) && m.time.firstToken >= m.time.created && mEnd > m.time.firstToken && !mHiddenReasoning) {
       const candidate = (mEnd - m.time.firstToken) / 1000
       if (!mTokens || mTokens <= candidate * 3000) mDur = candidate
+      convTtftSum += (m.time.firstToken - m.time.created) / 1000
+      convTtftCount += 1
+    } else if (m.time.firstToken !== undefined && Number.isFinite(m.time.firstToken) && m.time.firstToken >= m.time.created) {
+      convTtftSum += (m.time.firstToken - m.time.created) / 1000
+      convTtftCount += 1
     }
     if (mDur > 0 && (mTokens > 0 || !mApprox)) {
+      convSteps += 1
+      convOutput += mOut
+      convReasoning += mReas
       convTokens += mTokens
       convDuration += mDur
     }
   }
-  if (convDuration > 0 && (convTokens > 0 || convHasExact)) {
-    result.conversationRate = convTokens / convDuration
+  if (convSteps > 0) {
+    const convRate = convDuration > 0 && (convTokens > 0 || convHasExact) ? convTokens / convDuration : undefined
+    result.conversationRate = convRate
     result.conversationApproximate = convApprox
+    result.conversation = {
+      steps: convSteps,
+      output: convOutput,
+      reasoning: convReasoning,
+      total: convTokens,
+      duration: convDuration,
+      rate: convRate,
+      avgTtft: convTtftCount > 0 ? convTtftSum / convTtftCount : undefined,
+      approximate: convApprox,
+    }
   }
   return result
 }
