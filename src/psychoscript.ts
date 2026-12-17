@@ -104,16 +104,62 @@ function mergeLiveBuffer(messages: Message[], buf: LiveBuffer | undefined, sessi
 module.exports = plugin.defineWindow((ctx: any) => {
   const Sessions = ctx.GetService("Sessions")
   const Server = ctx.GetService("Server")
+  const Http = ctx.GetService("Http")
   const I18n = ctx.GetService("I18n")
 
   let connected = Boolean(Server.IsLive())
   let timer: number | null = null
+  let tickCount = 0
 
   const messagesCache = new Map<string, Message[]>()
   const versionCache = new Map<string, string>()
   const liveBuffers = new Map<string, LiveBuffer>()
   const inFlight = new Set<string>()
   const pendingFetch = new Set<string>()
+  let lastSlotMetrics: {
+    predictedN?: number
+    predictedMs?: number
+    predictedPerSecond?: number
+    promptMs?: number
+    promptPerSecond?: number
+    isProcessing: boolean
+    ts: number
+  } | null = null
+  let slotInFlight = false
+
+  async function fetchMl1Slots() {
+    if (slotInFlight) return
+    slotInFlight = true
+    try {
+      const res = await Http.FetchAsync({
+        url: "http://ml-1:8000/slots",
+        method: "GET",
+        timeout: 1,
+      })
+      const raw = res?.json ?? (res?.text ? JSON.parse(res.text) : null)
+      if (!Array.isArray(raw) || raw.length === 0) return
+      const active = raw.find((s: any) => s?.is_processing)
+      const chosen = active ?? raw.reduce((best: any, cur: any) =>
+        (cur?.id_task ?? 0) > (best?.id_task ?? 0) ? cur : best, raw[0])
+      if (!chosen) return
+      const t = chosen.timings
+      const nDecoded = chosen.next_token?.[0]?.n_decoded
+      lastSlotMetrics = {
+        predictedN: typeof t?.predicted_n === "number" ? t.predicted_n : (typeof nDecoded === "number" && nDecoded > 0 ? nDecoded : undefined),
+        predictedMs: typeof t?.predicted_ms === "number" && t.predicted_ms > 0 ? t.predicted_ms : undefined,
+        predictedPerSecond: typeof t?.predicted_per_second === "number" && t.predicted_per_second > 0 ? t.predicted_per_second : undefined,
+        promptMs: typeof t?.prompt_ms === "number" && t.prompt_ms > 0 ? t.prompt_ms : undefined,
+        promptPerSecond: typeof t?.prompt_per_second === "number" && t.prompt_per_second > 0 ? t.prompt_per_second : undefined,
+        isProcessing: Boolean(chosen.is_processing),
+        ts: Date.now(),
+      }
+      pill.Refresh()
+    } catch {
+      // Ignore transient network errors to ml-1.
+    } finally {
+      slotInFlight = false
+    }
+  }
 
   function getOrCreateBuffer(sessionId: string, messageId: string): LiveBuffer {
     const existing = liveBuffers.get(sessionId)
@@ -157,13 +203,23 @@ module.exports = plugin.defineWindow((ctx: any) => {
 
   const syncTimer = (sessionId: string | undefined, busy: boolean) => {
     if (busy && timer === null) {
+      tickCount = 0
       timer = setInterval(() => {
+        tickCount += 1
+        const routed = Sessions.Routed()
+        if (tickCount % 2 === 0 && routed?.providerId === "ml1") {
+          void fetchMl1Slots()
+        }
         pill.Refresh()
       }, 250)
     } else if (!busy && timer !== null) {
       clearInterval(timer)
       timer = null
-      if (sessionId) void fetchMessages(sessionId)
+      if (sessionId) {
+        void fetchMessages(sessionId)
+        const s = Sessions.Get(sessionId)
+        if (s?.providerId === "ml1") void fetchMl1Slots()
+      }
     }
   }
 
@@ -191,6 +247,29 @@ module.exports = plugin.defineWindow((ctx: any) => {
       messages,
     }
     const measurement = measure(snapshot, Date.now())
+    if (
+      session?.providerId === "ml1" &&
+      lastSlotMetrics &&
+      Date.now() - lastSlotMetrics.ts < 15_000 &&
+      (busy ? lastSlotMetrics.isProcessing : true)
+    ) {
+      if (lastSlotMetrics.predictedN !== undefined && lastSlotMetrics.predictedN > 0) {
+        measurement.total = lastSlotMetrics.predictedN
+        measurement.approximate = false
+        if (measurement.status === "waiting") measurement.status = "streaming"
+      }
+      if (lastSlotMetrics.predictedMs !== undefined) {
+        measurement.duration = lastSlotMetrics.predictedMs / 1000
+      }
+      if (lastSlotMetrics.predictedPerSecond !== undefined) {
+        measurement.rate = lastSlotMetrics.predictedPerSecond
+      } else if (measurement.total && measurement.duration && measurement.duration > 0) {
+        measurement.rate = measurement.total / measurement.duration
+      }
+      if (lastSlotMetrics.promptMs !== undefined && measurement.ttft === undefined) {
+        measurement.ttft = lastSlotMetrics.promptMs / 1000
+      }
+    }
     const locale = I18n.Locale()?.tag ?? "en-US"
     return present(measurement, locale, true, (n) => I18n.Number(n, { maximumFractionDigits: 1 }))
   }
