@@ -16,7 +16,6 @@ function normalizeMessages(json: unknown, session?: any): Message[] {
       : []
   if (raw.length === 0) return []
   const items = raw as Message[]
-  // /api/session/:id/message?order=desc returns newest first; measure() expects chronological order.
   const ordered =
     items.length >= 2 && (items[0]?.time?.created ?? 0) > (items[items.length - 1]?.time?.created ?? 0)
       ? [...items].reverse()
@@ -47,17 +46,55 @@ module.exports = plugin.defineWindow((ctx: any) => {
 
   let connected = Boolean(Server.IsLive())
   let timer: number | null = null
-  let liveTick = 0
+  let tickCount = 0
 
-  const syncTimer = (busy: boolean) => {
+  const messagesCache = new Map<string, Message[]>()
+  const versionCache = new Map<string, string>()
+  const inFlight = new Set<string>()
+  const pendingFetch = new Set<string>()
+
+  async function fetchMessages(sessionId: string) {
+    if (!sessionId) return
+    if (inFlight.has(sessionId)) {
+      pendingFetch.add(sessionId)
+      return
+    }
+    inFlight.add(sessionId)
+    try {
+      const res = await Server.RequestAsync(
+        "GET",
+        `/api/session/${Server.EncodeUri(sessionId)}/message?limit=20&order=desc`,
+      )
+      if (res?.ok && res.json !== undefined) {
+        const session = Sessions.Get(sessionId)
+        messagesCache.set(sessionId, normalizeMessages(res.json, session))
+        pill.Refresh()
+      }
+    } catch {
+      // Keep last known messages on transient errors so the pill never flickers.
+    } finally {
+      inFlight.delete(sessionId)
+      if (pendingFetch.delete(sessionId)) {
+        void fetchMessages(sessionId)
+      }
+    }
+  }
+
+  const syncTimer = (sessionId: string | undefined, busy: boolean) => {
     if (busy && timer === null) {
+      tickCount = 0
       timer = setInterval(() => {
-        liveTick += 1
+        tickCount += 1
+        const routed = Sessions.Routed()
+        if (routed?.id && tickCount % 2 === 0) {
+          void fetchMessages(routed.id)
+        }
         pill.Refresh()
       }, 250)
     } else if (!busy && timer !== null) {
       clearInterval(timer)
       timer = null
+      if (sessionId) void fetchMessages(sessionId)
     }
   }
 
@@ -65,18 +102,17 @@ module.exports = plugin.defineWindow((ctx: any) => {
     const session = Sessions.Get(sessionId)
     const busy = Boolean(session?.busy)
     const routed = Sessions.Routed()
-    syncTimer(Boolean(routed && routed.id === sessionId && busy))
+    if (routed && routed.id === sessionId) {
+      syncTimer(sessionId, busy)
+    }
 
-    const baseVer = session ? `${session.version}:${session.messagesVersion}` : "0"
-    // Re-poll message state every ~500ms while actively streaming so live parts/tokens update.
-    const version = busy ? `${baseVer}:${Math.floor(liveTick / 2)}` : baseVer
-    const res = Server.Resource(
-      `/api/session/${Server.EncodeUri(sessionId)}/message?limit=20&order=desc`,
-      version,
-      false,
-    )
-    const messages = normalizeMessages(res.json, session)
+    const ver = session ? `${session.version}:${session.messagesVersion}` : "0"
+    if (versionCache.get(sessionId) !== ver) {
+      versionCache.set(sessionId, ver)
+      void fetchMessages(sessionId)
+    }
 
+    const messages = messagesCache.get(sessionId) ?? []
     const snapshot: Snapshot = {
       server: session?.serverId ?? "local",
       session: sessionId,
@@ -100,17 +136,17 @@ module.exports = plugin.defineWindow((ctx: any) => {
     },
     renderMenu(_view: any, props: { sessionId: string; directory: string }) {
       const view = computeView(props.sessionId)
-      return ui.col({ gap: 8, pad: 12, w: 360 }, [
-        ui.row({ align: "center", justify: "between", gap: 8 }, [
-          ui.text(view.title, { size: 13, weight: "semibold", color: "text-strong" }),
+      return ui.col({ gap: 8, pad: 10, w: "full" }, [
+        ui.row({ w: "full", align: "center", justify: "between", gap: 8 }, [
+          ui.text(view.title, { size: 13, weight: "semibold", color: "text-strong", shrink: false }),
           ui.badge({ text: view.label }),
         ]),
         ui.divider(),
         ui.col(
-          { gap: 6 },
+          { gap: 6, w: "full" },
           view.rows.map((row) =>
             row.detail !== undefined
-              ? ui.row({ key: row.id, justify: "between", align: "start", gap: 12 }, [
+              ? ui.row({ key: row.id, w: "full", justify: "between", align: "start", gap: 10 }, [
                   ui.text(row.label, { size: 12, color: "text-weak", shrink: false }),
                   ui.text(row.detail, {
                     size: 12,
@@ -123,7 +159,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
                     textAlign: "end",
                   }),
                 ])
-              : ui.text(row.label, { key: row.id, size: 11, color: "text-weaker", wrap: true }),
+              : ui.text(row.label, { key: row.id, w: "full", size: 11, color: "text-weaker", wrap: true }),
           ),
         ),
       ])
@@ -136,14 +172,15 @@ module.exports = plugin.defineWindow((ctx: any) => {
   })
 
   const routedSub = Sessions.RoutedChanged.Connect((session: any) => {
-    syncTimer(Boolean(session?.busy))
+    if (session?.id) void fetchMessages(session.id)
+    syncTimer(session?.id, Boolean(session?.busy))
     pill.Refresh()
   })
 
   const changedSub = Sessions.Changed.Connect((session: any) => {
     const routed = Sessions.Routed()
     if (routed && routed.id === session?.id) {
-      syncTimer(Boolean(session?.busy))
+      syncTimer(session.id, Boolean(session?.busy))
       pill.Refresh()
     }
   })
@@ -152,8 +189,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
     const routed = Sessions.Routed()
     const sid = ev?.data?.sessionID ?? ev?.data?.info?.sessionID
     if (routed && (!sid || sid === routed.id)) {
-      Server.Invalidate(`/api/session/${Server.EncodeUri(routed.id)}/message`)
-      pill.Refresh()
+      void fetchMessages(routed.id)
     }
   })
 
