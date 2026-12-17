@@ -204,46 +204,124 @@ module.exports = plugin.defineWindow((ctx: any) => {
     }
     const measurement = measure(snapshot, Date.now())
     const locale = I18n.Locale()?.tag ?? "en-US"
-    return present(measurement, locale, true, (n) => I18n.Number(n, { maximumFractionDigits: 1 }))
+    const view = present(measurement, locale, true, (n) => I18n.Number(n, { maximumFractionDigits: 1 }))
+    return { measurement, view }
+  }
+
+  function renderStatTile(label: string, value: string) {
+    return ui.col(
+      {
+        grow: 1,
+        shrink: true,
+        gap: 2,
+        px: 9,
+        py: 7,
+        radius: 7,
+        fill: "surface-1",
+        border: "border-weak",
+      },
+      [
+        ui.text(label, { size: 10, color: "text-weaker", noWrap: true }),
+        ui.text(value, { size: 12, weight: "semibold", mono: true, tabular: true, color: "text-strong", noWrap: true }),
+      ],
+    )
   }
 
   const pill = ctx.AddComposerPill({
     id: "speed",
     show(props: { sessionId: string; directory: string }) {
-      const view = computeView(props.sessionId)
+      const { measurement, view } = computeView(props.sessionId)
+      const tone =
+        measurement.status === "failed"
+          ? "danger"
+          : measurement.status === "interrupted" || measurement.status === "disconnected"
+            ? "warning"
+            : measurement.status === "done"
+              ? "success"
+              : undefined
       return {
         label: view.label,
         title: view.title,
+        ...(tone ? { tone } : {}),
       }
     },
     renderMenu(_view: any, props: { sessionId: string; directory: string }) {
-      const view = computeView(props.sessionId)
-      return ui.col({ gap: 8, pad: 10, w: "full" }, [
-        ui.row({ w: "full", align: "center", justify: "between", gap: 8 }, [
-          ui.text(view.title, { size: 13, weight: "semibold", color: "text-strong", shrink: false }),
-          ui.badge({ text: view.label }),
+      const { measurement, view } = computeView(props.sessionId)
+      const rowVal = (id: string) => view.rows.find((r) => r.id === id)?.detail ?? "—"
+      const isLive = measurement.status === "streaming" || measurement.status === "waiting" || measurement.status === "tools"
+      const isDone = measurement.status === "done"
+      const statusText =
+        measurement.status === "streaming"
+          ? "Generating"
+          : measurement.status === "tools"
+            ? "Tool running"
+            : measurement.status === "waiting"
+              ? "Waiting"
+              : measurement.status === "done"
+                ? "Done"
+                : measurement.status === "failed"
+                  ? "Failed"
+                  : measurement.status === "interrupted"
+                    ? "Interrupted"
+                    : "Disconnected"
+      const heroRate =
+        measurement.rate !== undefined
+          ? `${measurement.approximate ? "≈ " : ""}${I18n.Number(Math.round(measurement.rate), { maximumFractionDigits: 0 })} tok/s`
+          : statusText
+      const convAvg = rowVal("conversationRate")
+
+      return ui.col({ gap: 10, pad: 10, w: "full" }, [
+        // Hero readout card
+        ui.col({ gap: 6, pad: 10, radius: 8, fill: "surface-1", border: "border-weak", w: "full" }, [
+          ui.row({ w: "full", align: "center", justify: "between", gap: 8 }, [
+            ui.text(view.title, { size: 11, weight: "medium", color: "text-weak" }),
+            ui.row({ gap: 5, align: "center" }, [
+              isLive
+                ? ui.loader({ size: 11 })
+                : isDone
+                  ? ui.icon("circle-check", { size: 12, color: "status-success" })
+                  : null,
+              ui.text(statusText, {
+                size: 11,
+                color: isDone
+                  ? "status-success"
+                  : measurement.status === "failed"
+                    ? "status-danger"
+                    : "text-weak",
+              }),
+            ]),
+          ]),
+          ui.row({ w: "full", align: "end", justify: "between", gap: 8 }, [
+            ui.text(heroRate, { size: 18, weight: "semibold", tabular: true, color: "text-strong", noWrap: true }),
+            convAvg !== "—"
+              ? ui.text(`Conv avg ${convAvg}`, { size: 11, tabular: true, color: "text-weak", noWrap: true })
+              : null,
+          ]),
         ]),
-        ui.divider(),
-        ui.col(
-          { gap: 6, w: "full" },
-          view.rows.map((row) =>
-            row.detail !== undefined
-              ? ui.row({ key: row.id, w: "full", justify: "between", align: "start", gap: 10 }, [
-                  ui.text(row.label, { size: 12, color: "text-weak", shrink: false }),
-                  ui.text(row.detail, {
-                    size: 12,
-                    mono: true,
-                    tabular: true,
-                    color: "text-base",
-                    grow: 1,
-                    shrink: true,
-                    wrap: true,
-                    textAlign: "end",
-                  }),
-                ])
-              : ui.text(row.label, { key: row.id, w: "full", size: 11, color: "text-weaker", wrap: true }),
+
+        // 2x2 stat grid
+        ui.col({ gap: 6, w: "full" }, [
+          ui.row({ gap: 6, w: "full" }, [
+            renderStatTile("Output", rowVal("output")),
+            renderStatTile("Reasoning", rowVal("reasoning")),
+          ]),
+          ui.row({ gap: 6, w: "full" }, [
+            renderStatTile("TTFT", rowVal("ttft")),
+            renderStatTile("Gen time", rowVal("duration")),
+          ]),
+        ]),
+
+        // Compact footer
+        ui.col({ gap: 3, w: "full", px: 2 }, [
+          ui.row({ w: "full", justify: "between", align: "center", gap: 8 }, [
+            ui.text("Model", { size: 11, color: "text-weaker", shrink: false }),
+            ui.text(rowVal("model"), { size: 11, mono: true, color: "text-weak", truncate: true, shrink: true }),
+          ]),
+          ui.text(
+            `${rowVal("precision")} · ${measurement.ttft !== undefined ? "Excludes TTFT & tools" : "Includes TTFT; excludes tools"}`,
+            { size: 10, color: "text-weaker", w: "full", wrap: true },
           ),
-        ),
+        ]),
       ])
     },
   })
