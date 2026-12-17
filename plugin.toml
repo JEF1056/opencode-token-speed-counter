@@ -4,4 +4,3 @@ version = "0.1.0"
 contract = "1.21"
 description = "Live tokens/sec counter for OpenCode Desktop with real-time estimates and final output and reasoning metrics."
 entry = "dist/init.js"
-capabilities = ["network"]
