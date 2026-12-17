@@ -94,14 +94,20 @@ export function measure(snapshot: Snapshot, now: number): Measurement {
   }
 
   const valid = (value: number) => Number.isFinite(value) && value >= 0
+  const characters = (type: string) => (message.content ?? []).reduce((sum, part) =>
+    sum + (part.type === type ? Array.from(part.text ?? "").length : 0), 0)
   if (streamed && message.tokens && valid(message.tokens.output) && valid(message.tokens.reasoning)) {
-    result.output = message.tokens.output
-    result.reasoning = message.tokens.reasoning
-    result.total = result.output + result.reasoning
+    const estReas = characters("reasoning") / 4
+    if (message.tokens.reasoning === 0 && estReas > 0 && message.tokens.output > 0) {
+      result.reasoning = Math.min(message.tokens.output, Math.round(estReas))
+      result.output = Math.max(0, message.tokens.output - result.reasoning)
+    } else {
+      result.output = message.tokens.output
+      result.reasoning = message.tokens.reasoning
+    }
+    result.total = message.tokens.output + message.tokens.reasoning
     result.approximate = false
   } else {
-    const characters = (type: string) => (message.content ?? []).reduce((sum, part) =>
-      sum + (part.type === type ? Array.from(part.text ?? "").length : 0), 0)
     result.output = characters("text") / 4
     result.reasoning = characters("reasoning") / 4
     result.total = result.output + result.reasoning
@@ -154,16 +160,22 @@ export function measure(snapshot: Snapshot, now: number): Measurement {
     let mOut = 0
     let mReas = 0
     let mApprox = true
+    const mReasEst = (m.content ?? []).reduce((sum, part) =>
+      sum + (part.type === "reasoning" ? Array.from(part.text ?? "").length : 0), 0) / 4
     if (mStreamed && m.tokens && valid(m.tokens.output) && valid(m.tokens.reasoning)) {
-      mOut = m.tokens.output
-      mReas = m.tokens.reasoning
+      if (m.tokens.reasoning === 0 && mReasEst > 0 && m.tokens.output > 0) {
+        mReas = Math.min(m.tokens.output, Math.round(mReasEst))
+        mOut = Math.max(0, m.tokens.output - mReas)
+      } else {
+        mOut = m.tokens.output
+        mReas = m.tokens.reasoning
+      }
       mApprox = false
       convHasExact = true
     } else {
       mOut = (m.content ?? []).reduce((sum, part) =>
         sum + (part.type === "text" ? Array.from(part.text ?? "").length : 0), 0) / 4
-      mReas = (m.content ?? []).reduce((sum, part) =>
-        sum + (part.type === "reasoning" ? Array.from(part.text ?? "").length : 0), 0) / 4
+      mReas = mReasEst
       convApprox = true
     }
     const mTokens = mOut + mReas

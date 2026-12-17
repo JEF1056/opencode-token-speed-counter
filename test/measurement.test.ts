@@ -139,3 +139,16 @@ test("French and English labels expose status, model, precision and compatibilit
   assert.equal(present(value, "fr", false).label, "Indisponible")
   assert.match(present(measure(snapshot(), 3000), "fr").label, /2 tok\/s/)
 })
+
+test("preserves reasoning estimate when provider reports reasoning=0 alongside reasoning parts", () => {
+  const value = measure(snapshot([assistant({
+    tokens: { output: 100, reasoning: 0 },
+    time: { created: 1000, streamed: 3000 },
+    content: [{ type: "reasoning", text: "a".repeat(80) }, { type: "text", text: "ok" }],
+  })]), 3000)
+  assert.equal(value.total, 100)
+  assert.equal(value.reasoning, 20)
+  assert.equal(value.output, 80)
+  assert.equal(value.conversation?.reasoning, 20)
+  assert.equal(value.conversation?.total, 100)
+})
