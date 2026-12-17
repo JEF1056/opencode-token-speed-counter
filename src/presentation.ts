@@ -3,26 +3,36 @@ import type { Measurement, Status } from "./measurement.js"
 const en = {
   title: "Token speed", waiting: "Waiting", streaming: "Generating", tools: "Tool running",
   done: "done", interrupted: "Interrupted", failed: "Failed", disconnected: "Disconnected", unavailable: "Unavailable",
-  output: "Output tokens", reasoning: "Reasoning tokens", total: "Total generated", duration: "Request duration",
+  output: "Output tokens", reasoning: "Reasoning tokens", total: "Total generated", ttft: "TTFT", duration: "Generation duration",
   model: "Model", precision: "Measurement", reported: "Provider counters", estimated: "Estimate: 4 Unicode characters/token",
   timing: "Includes first-token wait; excludes tool execution",
+  timingGen: "Excludes TTFT and tool execution",
   caveat: "Hidden reasoning and tool arguments cannot be estimated from displayed text.",
   compatibility: "Requires OpenCode Desktop 2.2.1 or later",
 }
 const fr: typeof en = {
   title: "Vitesse des tokens", waiting: "En attente", streaming: "Génération", tools: "Outil en cours",
   done: "terminé", interrupted: "Interrompu", failed: "Échec", disconnected: "Déconnecté", unavailable: "Indisponible",
-  output: "Tokens de sortie", reasoning: "Tokens de raisonnement", total: "Total généré", duration: "Durée de requête",
+  output: "Tokens de sortie", reasoning: "Tokens de raisonnement", total: "Total généré", ttft: "TTFT", duration: "Durée de génération",
   model: "Modèle", precision: "Mesure", reported: "Compteurs du fournisseur", estimated: "Estimation : 4 caractères Unicode/token",
   timing: "Inclut l’attente du premier token ; exclut les outils",
+  timingGen: "Exclut le TTFT et les outils",
   caveat: "Le raisonnement masqué et les arguments d’outils ne peuvent pas être estimés à partir du texte affiché.",
   compatibility: "Nécessite OpenCode Desktop 2.2.1 ou ultérieur",
 }
 
-export function present(value: Measurement, locale: string, compatible = true) {
+export function present(
+  value: Measurement,
+  locale: string,
+  compatible = true,
+  formatNumber?: (n: number) => string,
+) {
   const text = locale.toLowerCase().startsWith("fr") ? fr : en
-  const format = new Intl.NumberFormat(locale, { maximumFractionDigits: 1 })
-  const number = (value: number | undefined) => value === undefined ? "—" : format.format(value)
+  const format = formatNumber
+    ?? (typeof Intl !== "undefined" && typeof Intl.NumberFormat === "function"
+      ? ((n: number) => new Intl.NumberFormat(locale, { maximumFractionDigits: 1 }).format(n))
+      : ((n: number) => n.toFixed(1).replace(/\.0$/, "")))
+  const number = (n: number | undefined) => n === undefined ? "—" : format(n)
   const prefix = value.approximate ? "≈ " : ""
   const status: Status = value.status
   const rate = value.rate === undefined ? undefined : `${prefix}${number(value.rate)} tok/s`
@@ -34,10 +44,11 @@ export function present(value: Measurement, locale: string, compatible = true) {
       { id: "output", label: text.output, detail: `${prefix}${number(value.output)}` },
       { id: "reasoning", label: text.reasoning, detail: `${prefix}${number(value.reasoning)}` },
       { id: "total", label: text.total, detail: `${prefix}${number(value.total)}` },
+      ...(value.ttft !== undefined ? [{ id: "ttft", label: text.ttft, detail: `${number(value.ttft)} s` }] : []),
       { id: "duration", label: text.duration, detail: value.duration === undefined ? "—" : `${number(value.duration)} s` },
       { id: "model", label: text.model, detail: value.model ?? "—" },
       { id: "precision", label: text.precision, detail: value.approximate ? text.estimated : text.reported },
-      { id: "timing", label: text.timing },
+      { id: "timing", label: value.ttft !== undefined ? text.timingGen : text.timing },
       ...(value.approximate ? [{ id: "caveat", label: text.caveat }] : []),
     ],
   }

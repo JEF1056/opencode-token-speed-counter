@@ -10,16 +10,17 @@
   "exports": {
     ".": "./dist/server.js",
     "./server": "./dist/server.js",
-    "./gui-experimental": "./dist/gui-experimental.cjs"
+    "./gui-experimental": "./plugin.toml"
   },
   "files": [
     "dist",
+    "plugin.toml",
     "README.md"
   ],
   "scripts": {
     "install:local": "node scripts/configure.mjs install",
     "uninstall:local": "node scripts/configure.mjs uninstall",
-    "build": "tsc -p tsconfig.build.json && vite build",
+    "build": "tsc -p tsconfig.build.json && vite build && esbuild src/psychoscript.ts --bundle --format=cjs --platform=neutral --external:@opencode/plugin --external:@opencode/ui --outfile=dist/init.js",
     "typecheck": "tsc --noEmit",
     "test": "tsx --conditions=browser --test test/*.test.ts test/*.test.mjs",
     "check": "npm run typecheck && npm test && npm run build && npm run test:package",

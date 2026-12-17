@@ -2,7 +2,7 @@
 export interface Message {
   id: string
   type: string
-  time: { created: number; streamed?: number; completed?: number }
+  time: { created: number; firstToken?: number; streamed?: number; completed?: number }
   model?: { providerID: string; id: string }
   content?: readonly {
     type: string
@@ -29,6 +29,7 @@ export interface Measurement {
   approximate: boolean
   rate?: number
   duration?: number
+  ttft?: number
   output?: number
   reasoning?: number
   total?: number
@@ -69,9 +70,11 @@ export function measure(snapshot: Snapshot, now: number): Measurement {
   }
   // Never substitute completed: it includes tool settlement. Freeze on disconnect/aborted streams.
   const end = streamed ? message.time.streamed! : terminal || !snapshot.connected ? undefined : now
-  if (end !== undefined && Number.isFinite(end) && Number.isFinite(message.time.created) &&
-      message.time.created > 0 && end > message.time.created) {
-    result.duration = (end - message.time.created) / 1000
+  const created = message.time.created
+  const firstToken = message.time.firstToken
+  if (firstToken !== undefined && Number.isFinite(firstToken) && Number.isFinite(created) &&
+      created > 0 && firstToken >= created) {
+    result.ttft = (firstToken - created) / 1000
   }
 
   const valid = (value: number) => Number.isFinite(value) && value >= 0
@@ -86,6 +89,23 @@ export function measure(snapshot: Snapshot, now: number): Measurement {
     result.output = characters("text") / 4
     result.reasoning = characters("reasoning") / 4
     result.total = result.output + result.reasoning
+  }
+
+  // Match OpenCode's generation-duration logic: use firstToken -> end when valid,
+  // falling back to created -> end if firstToken is missing, hidden reasoning occurred,
+  // or rate exceeds 3000 tok/s sanity cap.
+  const hasHiddenReasoning = (message.tokens?.reasoning ?? 0) > 0 &&
+    !(message.content ?? []).some((part) => part.type === "reasoning" && (part.text?.length ?? 0) > 0)
+  if (end !== undefined && Number.isFinite(end) && Number.isFinite(created) && created > 0 && end > created) {
+    const totalDur = (end - created) / 1000
+    let genDur = totalDur
+    if (firstToken !== undefined && Number.isFinite(firstToken) && firstToken >= created && end > firstToken && !hasHiddenReasoning) {
+      const candidate = (end - firstToken) / 1000
+      if (!result.total || result.total <= candidate * 3000) {
+        genDur = candidate
+      }
+    }
+    result.duration = genDur
   }
   if (result.duration !== undefined && result.total !== undefined &&
       (result.total > 0 || !result.approximate)) result.rate = result.total / result.duration
