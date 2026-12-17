@@ -8,6 +8,17 @@ declare function clearInterval(id: number): void
 const plugin = require("@opencode/plugin")
 const ui = require("@opencode/ui")
 
+interface LiveBuffer {
+  messageId: string
+  created: number
+  firstToken?: number
+  streamed?: number
+  completed?: number
+  tokens?: { output: number; reasoning: number }
+  textParts: Map<number, string>
+  reasoningParts: Map<number, string>
+}
+
 function normalizeMessages(json: unknown, session?: any): Message[] {
   const raw = Array.isArray(json)
     ? json
@@ -39,6 +50,57 @@ function normalizeMessages(json: unknown, session?: any): Message[] {
   return ordered
 }
 
+function mergeLiveBuffer(messages: Message[], buf: LiveBuffer | undefined, session?: any): Message[] {
+  if (!buf) return messages
+  const liveParts: { type: string; text: string }[] = []
+  for (const text of buf.reasoningParts.values()) {
+    if (text) liveParts.push({ type: "reasoning", text })
+  }
+  for (const text of buf.textParts.values()) {
+    if (text) liveParts.push({ type: "text", text })
+  }
+
+  const idx = messages.findLastIndex((m) => m.id === buf.messageId)
+  if (idx !== -1) {
+    const base = messages[idx]
+    // Once server has streamed timestamp + tokens, prefer server's authoritative record.
+    if (base.time.streamed !== undefined && base.tokens) return messages
+    const merged: Message = {
+      ...base,
+      time: {
+        ...base.time,
+        created: base.time.created || buf.created,
+        firstToken: base.time.firstToken ?? buf.firstToken,
+        streamed: base.time.streamed ?? buf.streamed,
+        completed: base.time.completed ?? buf.completed,
+      },
+      tokens: base.tokens ?? buf.tokens,
+      content: liveParts.length > 0 ? liveParts : base.content,
+    }
+    const copy = [...messages]
+    copy[idx] = merged
+    return copy
+  }
+
+  const synthetic: Message = {
+    id: buf.messageId,
+    type: "assistant",
+    model:
+      session?.providerId && session?.modelId
+        ? { providerID: session.providerId, id: session.modelId }
+        : undefined,
+    time: {
+      created: buf.created,
+      firstToken: buf.firstToken,
+      streamed: buf.streamed,
+      completed: buf.completed,
+    },
+    tokens: buf.tokens,
+    content: liveParts,
+  }
+  return [...messages, synthetic]
+}
+
 module.exports = plugin.defineWindow((ctx: any) => {
   const Sessions = ctx.GetService("Sessions")
   const Server = ctx.GetService("Server")
@@ -46,12 +108,25 @@ module.exports = plugin.defineWindow((ctx: any) => {
 
   let connected = Boolean(Server.IsLive())
   let timer: number | null = null
-  let tickCount = 0
 
   const messagesCache = new Map<string, Message[]>()
   const versionCache = new Map<string, string>()
+  const liveBuffers = new Map<string, LiveBuffer>()
   const inFlight = new Set<string>()
   const pendingFetch = new Set<string>()
+
+  function getOrCreateBuffer(sessionId: string, messageId: string): LiveBuffer {
+    const existing = liveBuffers.get(sessionId)
+    if (existing && existing.messageId === messageId) return existing
+    const fresh: LiveBuffer = {
+      messageId,
+      created: Date.now(),
+      textParts: new Map(),
+      reasoningParts: new Map(),
+    }
+    liveBuffers.set(sessionId, fresh)
+    return fresh
+  }
 
   async function fetchMessages(sessionId: string) {
     if (!sessionId) return
@@ -82,13 +157,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
 
   const syncTimer = (sessionId: string | undefined, busy: boolean) => {
     if (busy && timer === null) {
-      tickCount = 0
       timer = setInterval(() => {
-        tickCount += 1
-        const routed = Sessions.Routed()
-        if (routed?.id && tickCount % 2 === 0) {
-          void fetchMessages(routed.id)
-        }
         pill.Refresh()
       }, 250)
     } else if (!busy && timer !== null) {
@@ -112,7 +181,8 @@ module.exports = plugin.defineWindow((ctx: any) => {
       void fetchMessages(sessionId)
     }
 
-    const messages = messagesCache.get(sessionId) ?? []
+    const baseMessages = messagesCache.get(sessionId) ?? []
+    const messages = mergeLiveBuffer(baseMessages, liveBuffers.get(sessionId), session)
     const snapshot: Snapshot = {
       server: session?.serverId ?? "local",
       session: sessionId,
@@ -186,10 +256,82 @@ module.exports = plugin.defineWindow((ctx: any) => {
   })
 
   const eventSub = Server.OnEvent("session.").Connect((ev: any) => {
-    const routed = Sessions.Routed()
-    const sid = ev?.data?.sessionID ?? ev?.data?.info?.sessionID
-    if (routed && (!sid || sid === routed.id)) {
-      void fetchMessages(routed.id)
+    const type = ev?.type as string | undefined
+    const d = ev?.data
+    const sid = d?.sessionID as string | undefined
+    const mid = d?.assistantMessageID as string | undefined
+    if (!type || !sid) return
+
+    if (type === "session.step.started" && mid) {
+      liveBuffers.set(sid, {
+        messageId: mid,
+        created: typeof d?.started === "number" ? d.started : Date.now(),
+        textParts: new Map(),
+        reasoningParts: new Map(),
+      })
+      pill.Refresh()
+      return
+    }
+
+    if (type === "session.step.first-token" && mid) {
+      const buf = getOrCreateBuffer(sid, mid)
+      if (buf.firstToken === undefined) buf.firstToken = Date.now()
+      pill.Refresh()
+      return
+    }
+
+    if (type === "session.reasoning.delta" && mid && typeof d?.delta === "string") {
+      const buf = getOrCreateBuffer(sid, mid)
+      if (buf.firstToken === undefined) buf.firstToken = Date.now()
+      const ord = typeof d.ordinal === "number" ? d.ordinal : 0
+      buf.reasoningParts.set(ord, (buf.reasoningParts.get(ord) ?? "") + d.delta)
+      pill.Refresh()
+      return
+    }
+
+    if (type === "session.reasoning.ended" && mid && typeof d?.text === "string") {
+      const buf = getOrCreateBuffer(sid, mid)
+      const ord = typeof d.ordinal === "number" ? d.ordinal : 0
+      buf.reasoningParts.set(ord, d.text)
+      pill.Refresh()
+      return
+    }
+
+    if (type === "session.text.delta" && mid && typeof d?.delta === "string") {
+      const buf = getOrCreateBuffer(sid, mid)
+      if (buf.firstToken === undefined) buf.firstToken = Date.now()
+      const ord = typeof d.ordinal === "number" ? d.ordinal : 0
+      buf.textParts.set(ord, (buf.textParts.get(ord) ?? "") + d.delta)
+      pill.Refresh()
+      return
+    }
+
+    if (type === "session.text.ended" && mid && typeof d?.text === "string") {
+      const buf = getOrCreateBuffer(sid, mid)
+      const ord = typeof d.ordinal === "number" ? d.ordinal : 0
+      buf.textParts.set(ord, d.text)
+      pill.Refresh()
+      return
+    }
+
+    if (type === "session.step.streamed" && mid) {
+      const buf = getOrCreateBuffer(sid, mid)
+      buf.streamed = Date.now()
+      void fetchMessages(sid)
+      return
+    }
+
+    if (type === "session.step.ended" && mid) {
+      const buf = getOrCreateBuffer(sid, mid)
+      buf.completed = Date.now()
+      if (d?.tokens && typeof d.tokens.output === "number") {
+        buf.tokens = {
+          output: d.tokens.output,
+          reasoning: typeof d.tokens.reasoning === "number" ? d.tokens.reasoning : 0,
+        }
+      }
+      void fetchMessages(sid)
+      return
     }
   })
 
