@@ -128,6 +128,7 @@ module.exports = plugin.defineWindow((ctx: any) => {
   const messagesCache = new Map<string, Message[]>()
   const versionCache = new Map<string, string>()
   const liveBuffers = new Map<string, LiveBuffer>()
+  const lastRateCache = new Map<string, { rate: number; approximate: boolean }>()
   const inFlight = new Set<string>()
   const pendingFetch = new Set<string>()
 
@@ -262,11 +263,32 @@ module.exports = plugin.defineWindow((ctx: any) => {
     id: "speed",
     show(props: { sessionId: string; directory: string }) {
       const { measurement, view, busy } = computeView(props.sessionId)
-      if (measurement.rate === undefined) return null
-      if (!busy && measurement.completedAt !== undefined && Date.now() - measurement.completedAt >= IDLE_HIDE_MS) {
-        return null
+      if (measurement.rate !== undefined) {
+        lastRateCache.set(props.sessionId, {
+          rate: measurement.rate,
+          approximate: measurement.approximate,
+        })
       }
-      const rateText = `${measurement.approximate ? "≈ " : ""}${I18n.Number(Math.round(measurement.rate), { maximumFractionDigits: 0 })} tok/s`
+
+      if (!busy) {
+        if (measurement.rate === undefined) return null
+        if (measurement.completedAt !== undefined && Date.now() - measurement.completedAt >= IDLE_HIDE_MS) {
+          return null
+        }
+      }
+
+      const cached = lastRateCache.get(props.sessionId)
+      const activeRate = measurement.rate ?? cached?.rate ?? measurement.conversation?.rate
+      const activeApprox =
+        measurement.rate !== undefined
+          ? measurement.approximate
+          : cached
+            ? cached.approximate
+            : Boolean(measurement.conversation?.approximate)
+      const rateText =
+        activeRate !== undefined
+          ? `${activeApprox ? "≈ " : ""}${I18n.Number(Math.round(activeRate), { maximumFractionDigits: 0 })} tok/s`
+          : "— tok/s"
       const tone =
         measurement.status === "failed"
           ? "danger"
