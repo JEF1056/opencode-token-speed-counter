@@ -59,7 +59,7 @@ export function measure(snapshot: Snapshot, now: number): Measurement {
   let status: Status = !terminal ? "streaming" : hasTools && snapshot.running ? "tools" : "done"
   if (idle?.outcome === "interrupted") status = "interrupted"
   else if (idle?.outcome === "failed" || message.error) status = "failed"
-  else if (!terminal && !message.content?.some((part) => part.text)) status = "waiting"
+  else if (!terminal && message.time.firstToken === undefined && !message.content?.some((part) => part.text)) status = "waiting"
   if (!snapshot.connected) status = "disconnected"
 
   const result: Measurement = {
